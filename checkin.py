@@ -31,6 +31,18 @@ try:
 except ImportError:
     turnstile_solver = None
 
+try:
+    from checkin_verdict import parse_checkin_response, is_auth_dead_403, looks_like_waf_html
+    VERDICT_AVAILABLE = True
+except ImportError:
+    VERDICT_AVAILABLE = False
+    def parse_checkin_response(status, body):
+        return {"kind": "fail", "status": status, "message": "verdict 模块缺失", "quota": None}
+    def is_auth_dead_403(status, body):
+        return False
+    def looks_like_waf_html(body):
+        return False
+
 
 class NewAPICheckin:
     """NewAPI 签到类"""
@@ -300,65 +312,72 @@ class NewAPICheckin:
 
         try:
             resp = self.session.post(f'{self.base_url}{self.checkin_path}', timeout=30)
+            body = resp.text or ''
+            status = resp.status_code
 
-            if resp.status_code == 401:
-                if self._try_login(verbose=True):
-                    print(f'[登录] 已自动续期，重试签到...')
-                    resp = self.session.post(f'{self.base_url}{self.checkin_path}', timeout=30)
-                else:
-                    result['message'] = '认证失败: Session 可能已过期，请重新获取'
-                    return result
-            if resp.status_code == 401:
-                result['message'] = '认证失败: 自动续期后仍 401'
-                return result
-
-            try:
-                data = resp.json()
-            except json.JSONDecodeError:
+            # WAF / 人机盾 HTML 响应：结果不明确，走 CF 绕过通道（不重复提交）
+            if VERDICT_AVAILABLE and looks_like_waf_html(body):
                 if detect_cloudflare_block:
-                    is_blocked, reason = detect_cloudflare_block(resp.status_code, resp.text)
+                    is_blocked, reason = detect_cloudflare_block(status, body)
                     if is_blocked:
                         print(f'[CF] 检测到 Cloudflare 拦截: {reason}')
                         return self._cf_bypass_checkin()
-                content_preview = resp.text[:200] if resp.text else '(空响应)'
-                result['message'] = f'响应格式错误 (HTTP {resp.status_code}): {content_preview}'
+                result['message'] = '命中人机盾或返回网页，结果不明确'
                 return result
 
-            if detect_cloudflare_block and resp.status_code in (403, 503):
-                is_blocked, reason = detect_cloudflare_block(resp.status_code, json.dumps(data))
-                if is_blocked:
-                    print(f'[CF] 检测到 Cloudflare 拦截: {reason}')
-                    return self._cf_bypass_checkin()
+            # 认证失效（401，或 403 且结构化消息表明 token/session 死）→ 先试自动续期
+            verdict = parse_checkin_response(status, body) if VERDICT_AVAILABLE else \
+                {"kind": "fail", "status": status, "message": body[:200], "quota": None}
+            if verdict['kind'] == 'expired':
+                if self._try_login(verbose=True):
+                    print(f'[登录] 已自动续期，重试签到...')
+                    resp = self.session.post(f'{self.base_url}{self.checkin_path}', timeout=30)
+                    body = resp.text or ''
+                    status = resp.status_code
+                    if VERDICT_AVAILABLE and looks_like_waf_html(body):
+                        if detect_cloudflare_block:
+                            is_blocked, reason = detect_cloudflare_block(status, body)
+                            if is_blocked:
+                                print(f'[CF] 检测到 Cloudflare 拦截: {reason}')
+                                return self._cf_bypass_checkin()
+                        result['message'] = '命中人机盾或返回网页，结果不明确'
+                        return result
+                    verdict = parse_checkin_response(status, body) if VERDICT_AVAILABLE else \
+                        {"kind": "fail", "status": status, "message": body[:200], "quota": None}
+                if verdict['kind'] == 'expired':
+                    result['message'] = '认证失败: ' + (verdict['message'] or 'token/session 已失效，请重新获取')
+                    return result
 
-            if resp.status_code == 200:
-                if data.get('success'):
-                    result['success'] = True
-                    result['message'] = data.get('message', '签到成功')
+            # 逐 kind 落定结果（纯函数裁定，见 checkin_verdict.py）
+            kind = verdict['kind']
+            msg = verdict.get('message') or ''
+            quota = verdict.get('quota')
 
-                    checkin_data = data.get('data', {})
-                    result['checkin_date'] = checkin_data.get('checkin_date')
-                    result['quota_awarded'] = checkin_data.get('quota_awarded')
-                else:
-                    result['message'] = data.get('message', '签到失败')
-                    # 部分站"今日已签过"走 200+success:false（如 LinkAPI: Already checked in today）→ 视为成功
-                    if '已签到' in result['message'] or 'already' in result['message'].lower():
-                        result['success'] = True
-                    # 站点要求 Turnstile（如 TaiCu）→ Camoufox 求解 token 后重试一次
-                    if turnstile_solver and ('turnstile' in result['message'].lower()):
-                        retry = self._turnstile_checkin()
-                        if retry:
-                            result = retry
-            else:
-                msg = data.get("message", "未知错误")
-                # "今天已经签到过了" 等也视为成功
-                if '已签到' in msg or 'already' in msg.lower():
-                    result['success'] = True
-                result['message'] = f'HTTP {resp.status_code}: {msg}'
-                # 部分 fork 对缺 Turnstile 返回非 200（如 400/421）
-                if turnstile_solver and 'turnstile' in msg.lower():
-                    retry = self._turnstile_checkin()
-                    if retry:
-                        result = retry
+            if kind in ('done', 'already'):
+                result['success'] = True
+                result['message'] = msg or ('今日已签到' if kind == 'already' else '签到成功')
+                result['quota_awarded'] = quota
+                # 尽量取签到日期（部分站 data.checkin_date）
+                try:
+                    d = json.loads(body.strip()) if body.strip().startswith('{') else None
+                    if isinstance(d, dict):
+                        cd = (d.get('data') or {}).get('checkin_date') or d.get('checkin_date')
+                        if cd:
+                            result['checkin_date'] = cd
+                except (ValueError, TypeError):
+                    pass
+            elif kind == 'waf':
+                result['message'] = msg or '命中人机盾或返回网页，结果不明确'
+            elif kind == 'unconfirmed':
+                result['message'] = f'签到未确认 (HTTP {status}): {msg or "无结构化证据"}'
+            else:  # fail
+                result['message'] = f'HTTP {status}: {msg or "签到失败"}'
+
+            # 站点要求 Turnstile（如 TaiCu）→ Camoufox 求解 token 后重试一次
+            if turnstile_solver and 'turnstile' in msg.lower():
+                retry = self._turnstile_checkin()
+                if retry:
+                    result = retry
 
         except requests.exceptions.Timeout:
             result['message'] = '请求超时'
