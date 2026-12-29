@@ -60,6 +60,16 @@ _AUTH_DEAD_403 = (
 _AUTH_DEAD_403_LOW = tuple(s.lower() for s in _AUTH_DEAD_403)
 # 明确成功措辞
 _DONE_MSG = ("签到成功", "领取成功", "check-in success", "checked in successfully")
+# 「签到功能/活动整体不可用」的唯一词表（对齐 TheFloodDragon/newapi-checkin 的
+# NOT_OPEN_PATTERNS，newapi 与 sub2api 共用，且优先于 already_done/登录判定）。
+# 只收「功能整体不可用」的说法；「资格不足」「等级不够」这类账号维度限制仍为失败。
+# 判为 not_open 后不计入失败数，也不触发重试/浏览器兜底（重试与求解都不会改变结果）。
+_NOT_OPEN_PATTERNS = (
+    "签到功能未启用", "签到功能已关闭", "签到功能暂未开放", "签到未开放",
+    "签到已关闭", "未开启签到", "活动未开始", "活动已结束", "活动未开放",
+    "checkin disabled", "check-in disabled", "checkin is disabled",
+    "checkin not enabled", "not available yet",
+)
 # WAF/人机盾特征（只看开头与关键标签，不看全文）
 _WAF_PREFIX = ("<!doctype", "<html", "<!doctypehtml")
 _WAF_MARKERS = (
@@ -180,6 +190,13 @@ def parse_checkin_response(status, body):
         return {"kind": "waf", "status": status,
                 "message": msg or "命中人机盾或返回网页", "quota": None}
 
+    # 「签到功能/活动整体不可用」—— 站点没开门，不是本工具或账号的故障。
+    # 优先于 already/expired/fail 判定，避免被「无效/过期」等宽泛登录词误伤；
+    # 且不计入失败数、不触发重试与浏览器兜底（重试与求解都不会改变结果）。
+    if msg and any(p in msg for p in _NOT_OPEN_PATTERNS):
+        return {"kind": "not_open", "status": status,
+                "message": msg or "签到功能未开放", "quota": None}
+
     if status == 401:
         return {"kind": "expired", "status": status,
                 "message": msg or "登录已失效", "quota": None}
@@ -239,3 +256,55 @@ def parse_checkin_response(status, body):
                 "message": msg, "quota": extract_quota(body)}
     return {"kind": "fail", "status": status,
             "message": msg or f"HTTP {status}", "quota": extract_quota(body)}
+
+
+# 今日签到状态字段（对齐 millylee/anyrouter-check-in 的 data.stats.checked_in_today 口径）。
+# 读取时容错：data 可为 null/非对象，字段可位于顶层或 stats 子对象。
+_CHECKED_TODAY_KEYS = ("checked_in_today", "checked_in", "claimed_today",
+                       "signed_today", "today_signed", "has_checked_in", "claimed")
+
+
+def checked_in_today_from(body):
+    """从 GET /api/user/checkin 响应里取今日是否已签到。
+
+    Returns:
+        True  —— 明确已签到
+        False —— 明确未签到
+        None  —— 无该字段或 JSON 解析失败（fail-closed，不据此改判）
+    """
+    if not body:
+        return None
+    try:
+        val = json.loads(body.strip())
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(val, dict):
+        return None
+    objs = [val]
+    data = val.get("data")
+    if isinstance(data, dict):
+        objs.append(data)
+        for sub in ("stats", "checkin"):
+            s = data.get(sub)
+            if isinstance(s, dict):
+                objs.append(s)
+    for sub in ("stats", "checkin"):
+        s = val.get(sub)
+        if isinstance(s, dict):
+            objs.append(s)
+    t = f = None
+    for o in objs:
+        for k in _CHECKED_TODAY_KEYS:
+            v = o.get(k)
+            if isinstance(v, bool):
+                if v:
+                    t = True
+                else:
+                    f = True
+    if t and f:        # 同一响应里冲突的证据：fail-closed
+        return None
+    if t:
+        return True
+    if f:
+        return False
+    return None

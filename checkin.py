@@ -32,7 +32,8 @@ except ImportError:
     turnstile_solver = None
 
 try:
-    from checkin_verdict import parse_checkin_response, is_auth_dead_403, looks_like_waf_html
+    from checkin_verdict import (parse_checkin_response, is_auth_dead_403, looks_like_waf_html,
+                                checked_in_today_from)
     VERDICT_AVAILABLE = True
 except ImportError:
     VERDICT_AVAILABLE = False
@@ -368,10 +369,17 @@ class NewAPICheckin:
                     pass
             elif kind == 'waf':
                 result['message'] = msg or '命中人机盾或返回网页，结果不明确'
+            elif kind == 'not_open':
+                # 站点签到功能/活动整体未开放：不是本工具或账号的故障，
+                # 不计入失败数，也不触发重试与浏览器兜底。
+                result['message'] = f'签到未开放: {msg or "站点未开放签到"}'
             elif kind == 'unconfirmed':
                 result['message'] = f'签到未确认 (HTTP {status}): {msg or "无结构化证据"}'
             else:  # fail
                 result['message'] = f'HTTP {status}: {msg or "签到失败"}'
+
+            # 对账兜底：2xx 但裁定为 unconfirmed（站方改了响应结构）→ 复查状态接口
+            result = self._reconcile_checkin(result)
 
             # 站点要求 Turnstile（如 TaiCu）→ Camoufox 求解 token 后重试一次
             if turnstile_solver and 'turnstile' in msg.lower():
@@ -386,6 +394,32 @@ class NewAPICheckin:
         except Exception as e:
             result['message'] = f'未知错误: {e}'
 
+        return result
+
+    def _reconcile_checkin(self, result: dict) -> dict:
+        """对账兜底：POST 返回 2xx 但裁定为 unconfirmed（站方改了响应结构、丢掉
+        success/quota_awarded 字段）时，额外发一次 GET /api/user/checkin 确认
+        checked_in_today，真签到了就从「未确认失败」升级为成功。
+
+        对齐 millylee/anyrouter-check-in 的「状态预检 + 对账」设计。纯防御：
+        平时零开销（不触发就不发 GET），只在站方 API 漂移时兜住，避免把
+        「其实签到了」记成失败。GET 失败/403/非 JSON 一律 fail-closed 保持原判。
+        """
+        if not VERDICT_AVAILABLE or result.get('success'):
+            return result
+        if result.get('message', '').startswith('签到未确认'):
+            url = f'{self.base_url}{self.checkin_path}'
+            try:
+                probe = self.session.get(url, timeout=30)
+            except requests.exceptions.RequestException:
+                return result
+            checked = checked_in_today_from(probe.text or '')
+            if checked is True:
+                result['success'] = True
+                result['message'] = '签到已确认（提交响应无奖励证据，经状态接口复查确认今日已签到）'
+            elif checked is False:
+                result['message'] = result.get('message', '') + '；状态接口复查显示今日尚未签到'
+            # checked is None → fail-closed，保持原判
         return result
 
     def _turnstile_checkin(self):
@@ -813,6 +847,17 @@ def main():
             account_result = {
                 'name': name,
                 'success': True,
+                'message': result['message'],
+            }
+            checkin_results.append(account_result)
+        elif '未开放' in result.get('message', '') or 'not_open' in result.get('message', '').lower():
+            # 站点签到功能/活动整体未开放（站点没开门），不是本工具或账号的故障：
+            # 不计入失败数，也不触发重试与浏览器兜底。
+            print(f'  结果: [未开放] {result["message"]}')
+            account_result = {
+                'name': name,
+                'success': False,
+                'not_open': True,
                 'message': result['message'],
             }
             checkin_results.append(account_result)
